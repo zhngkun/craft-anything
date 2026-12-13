@@ -96,6 +96,35 @@ fn enabling_a_toolset_counts_the_tools_listed() {
     assert_eq!(enabled["result"]["visible_tools"], json!(runs), "{enabled}");
 }
 
+/// #1825 through the MCP path: a client may send a number as text too, and `tools/call` goes
+/// through the same engine dispatch, so the schema reads `"5"` and `"0"` as the numbers asked for.
+#[test]
+fn numeric_strings_from_an_mcp_caller_are_read_as_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("image.bin");
+    std::fs::write(&path, b"Craft Anything firmware sample").unwrap();
+    let mut session = craft_anything_engine::testing::session();
+    session.settings.deep_mode = true;
+    let engine = Arc::new(Engine::new(session));
+    let input = format!(
+        "{}\n",
+        req(
+            1,
+            "tools/call",
+            json!({"name": "firmware_regions_list", "arguments": {
+                "path": path.to_string_lossy(),
+                "range": {"offset": "0", "length": "8"},
+                "limit": "5"
+            }})
+        )
+    );
+    let buf = Buf::default();
+    serve(engine, ServerOptions::default(), std::io::Cursor::new(input.into_bytes()), Box::new(buf.clone())).unwrap();
+    let out: Vec<Value> = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let r = response(&out, 1)["result"].clone();
+    assert_eq!(r["isError"], false, "{r}");
+}
+
 fn tool_names(v: &Value) -> Vec<String> {
     v["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
 }
@@ -372,22 +401,70 @@ fn always_for_this_project_on_a_consent_card_is_remembered() {
         })
     };
     let once = answerer(false);
-    assert_eq!(server.ask_consent("web_session_run", "why", &CancelToken::default()), Some(true));
+    assert_eq!(server.ask_consent("web_session_run", "why", &CancelToken::default()).unwrap(), Some(true));
     once.join().unwrap();
     assert!(Workspace::open(&ws.root).unwrap().manifest.allowed_actions.is_empty());
 
     // Always: remembered as `tool:<id>`, and the next call isn't asked (the token is already
     // cancelled, so asking would be refused, not waited on).
     let always = answerer(true);
-    assert_eq!(server.ask_consent("web_session_run", "why", &CancelToken::default()), Some(true));
+    assert_eq!(server.ask_consent("web_session_run", "why", &CancelToken::default()).unwrap(), Some(true));
     always.join().unwrap();
     assert_eq!(Workspace::open(&ws.root).unwrap().manifest.allowed_actions, vec!["tool:web_session_run".to_string()]);
     let cancelled = CancelToken::default();
     cancelled.cancel();
-    assert_eq!(server.ask_consent("web_session_run", "why", &cancelled), Some(true), "not asked again");
+    assert_eq!(server.ask_consent("web_session_run", "why", &cancelled).unwrap(), Some(true), "not asked again");
     assert!(inbox.pending().is_empty());
     // Another tool is still asked about.
-    assert_eq!(server.ask_consent("browser_other", "why", &cancelled), Some(false));
+    assert_eq!(server.ask_consent("browser_other", "why", &cancelled).unwrap(), Some(false));
+}
+
+/// A failed "always" save leaves the one-time consent in place and reports the unsaved choice in
+/// the project's feed instead of dropping it silently.
+#[test]
+fn a_busy_manifest_reports_an_unsaved_always_consent_and_keeps_the_one_time_yes() {
+    use craft_anything_engine::inbox::{Answer, Inbox, InboxDir};
+    use craft_anything_engine::workspace::{MANIFEST_LOCK, TargetRef, Workspace};
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(dir.path(), "t", "r", TargetRef::None).unwrap();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    engine.session().ext.insert(Arc::new(InboxDir(ws.inbox_dir())));
+    let server = Server::new(engine, ServerOptions::default(), Box::new(Buf::default()));
+    let held = craft_anything_platform::fs::open_lock_file(&ws.root.join(MANIFEST_LOCK), true).unwrap();
+    held.try_lock().unwrap();
+    let root = ws.inbox_dir();
+    let answerer = std::thread::spawn(move || {
+        let inbox = Inbox::new(root);
+        for _ in 0..400 {
+            if let Some(r) = inbox.pending().first() {
+                inbox.answer(&r.id, &Answer { allow: Some(true), always: true, ..Default::default() }).unwrap();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    assert_eq!(server.ask_consent("web_session_run", "why", &CancelToken::default()).unwrap(), Some(true), "the one-time consent stands");
+    answerer.join().unwrap();
+    drop(held);
+    assert!(Workspace::open(&ws.root).unwrap().manifest.allowed_actions.is_empty(), "nothing was saved");
+    let feed = craft_anything_engine::feed::load(&ws);
+    assert!(
+        feed.iter().any(|item| matches!(item, craft_anything_engine::feed::FeedItem::Error { message, remediation: Some(r), .. }
+            if message.contains("always for this project") && r.contains("asked again"))),
+        "{feed:?}"
+    );
+}
+
+#[test]
+fn an_inbox_failure_is_reported_instead_of_an_unanswered_consent_question() {
+    let dir = tempfile::tempdir().unwrap();
+    let inbox = dir.path().join("inbox");
+    std::fs::write(&inbox, b"Keep this existing file").unwrap();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    engine.session().ext.insert(Arc::new(craft_anything_engine::inbox::InboxDir(inbox.clone())));
+    let server = Server::new(engine, ServerOptions::default(), Box::new(Buf::default()));
+    assert!(server.ask_consent("web_session_run", "why", &CancelToken::default()).is_err());
+    assert_eq!(std::fs::read(inbox).unwrap(), b"Keep this existing file");
 }
 
 /// #855, #856: In restricted mode, tools that act on the machine (build_command_run, plugins_add,
@@ -531,6 +608,9 @@ fn restricted_web_opens_never_use_a_saved_sign_in() {
     ] {
         assert_eq!(server.restricted_args("web_site_open", args).unwrap()["signed_in"], false);
     }
+    // The person's own browser holds their sign-ins too, so it's refused here.
+    let err = server.restricted_args("web_site_open", json!({"url": "https://example.com", "cdp_endpoint": "http://127.0.0.1:9222"})).unwrap_err();
+    assert_eq!(err.details.as_ref().map(|d| d["param"].clone()), Some(json!("cdp_endpoint")), "{err:?}");
     // Other tools and unrestricted servers are left alone.
     assert_eq!(server.restricted_args("core_session_show", json!({})).unwrap(), json!({}));
     let open = Server::new(engine, ServerOptions::default(), Box::new(Buf::default()));
